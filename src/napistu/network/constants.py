@@ -292,6 +292,33 @@ SOURCE_VARS_DICT = {"string_wt": 10}
 # network propagation
 NET_PROPAGATION_DEFS = SimpleNamespace(PERSONALIZED_PAGERANK="personalized_pagerank")
 
+NET_PROPAGATION_ADDITIONAL_ARGS = SimpleNamespace(
+    DAMPING="damping",
+    DIRECTED="directed",
+    WEIGHTS="weights",
+)
+
+NET_PROPAGATION_DEFAULTS = SimpleNamespace(
+    DAMPING=0.85,
+    DIRECTED=True,
+    LOG_PROGRESS_INTERVAL=10,
+    MAX_ITER=200,
+    TOL=1e-6,
+)
+
+NET_PROPAGATION_BACKENDS = SimpleNamespace(
+    AUTO="auto",
+    IGRAPH="igraph",
+    TORCH="torch",
+)
+NET_PROPAGATION_TORCH_ARGS = (
+    NET_PROPAGATION_ADDITIONAL_ARGS.DAMPING,
+    NET_PROPAGATION_ADDITIONAL_ARGS.DIRECTED,
+    NET_PROPAGATION_ADDITIONAL_ARGS.WEIGHTS,
+)
+
+VALID_NET_PROPAGATION_BACKENDS = list(NET_PROPAGATION_BACKENDS.__dict__.values())
+
 NET_PROPAGATION_METRICS = SimpleNamespace(
     OBSERVED="observed",
     QUANTILE="quantile",
