@@ -12,13 +12,18 @@ from napistu.network.constants import (
     NAPISTU_GRAPH_VERTICES,
     NET_PROPAGATION_ADDITIONAL_ARGS,
     NET_PROPAGATION_BACKENDS,
+    NET_PROPAGATION_DEFAULTS,
     NET_PROPAGATION_METRICS,
     NULL_STRATEGIES,
 )
 from napistu.network.net_propagation import (
     NULL_GENERATORS,
+    PropagationMethod,
+    _batch_ppr_propagate,
     _compute_log2_enrichment,
     _edge_permutation_null,
+    _extract_ppr_transition_matrix,
+    _pagerank_wrapper,
     _parametric_null,
     _uniform_null,
     _vertex_permutation_null,
@@ -929,3 +934,169 @@ def test_torch_backend_ppr():
         result_torch[NET_PROPAGATION_METRICS.OBSERVED].values,
     )
     assert result_igraph.shape == result_torch.shape
+
+
+def _directed_dangling_graph():
+    """Directed graph with a sink, used to compare torch and igraph PPR."""
+    graph = ig.Graph(6, directed=True)
+    graph.vs[NAPISTU_GRAPH_VERTICES.NAME] = ["A", "B", "C", "D", "E", "F"]
+    graph.add_edges([(0, 1), (0, 2), (1, 3), (2, 3), (3, 4)])
+    graph.es["weight"] = [1.0, 4.0, 2.0, 1.0, 3.0]
+    graph.vs["attr1"] = [1.0, 0.0, 2.0, 0.0, 1.5, 0.5]
+    return graph
+
+
+def _torch_ppr_scores(graph, reset, additional_propagation_args=None):
+    """Run one torch PPR solve for a single reset vector."""
+    WT, dangling_mask = _extract_ppr_transition_matrix(
+        graph, additional_propagation_args
+    )
+    damping = (additional_propagation_args or {}).get(
+        NET_PROPAGATION_ADDITIONAL_ARGS.DAMPING, NET_PROPAGATION_DEFAULTS.DAMPING
+    )
+    personalization = np.asarray(reset, dtype=float).reshape(-1, 1)
+    return _batch_ppr_propagate(WT, personalization, damping, dangling_mask)[:, 0]
+
+
+def test_default_backend_runs_network_propagation_with_null():
+    """The public default backend completes a null comparison."""
+    graph = _directed_dangling_graph()
+    result = network_propagation_with_null(
+        graph,
+        ["attr1"],
+        null_strategy=NULL_STRATEGIES.VERTEX_PERMUTATION,
+        n_samples=4,
+    )
+    assert result.shape[0] == graph.vcount()
+    assert not result.isnull().any().any()
+
+
+def test_default_backend_falls_back_to_igraph_when_torch_is_missing(monkeypatch):
+    """A core install still runs null propagation when torch is absent."""
+    monkeypatch.setattr(
+        "napistu.network.net_propagation._is_torch_available", lambda: False
+    )
+    graph = _directed_dangling_graph()
+    result = network_propagation_with_null(
+        graph,
+        ["attr1"],
+        null_strategy=NULL_STRATEGIES.VERTEX_PERMUTATION,
+        n_samples=4,
+    )
+    assert result.shape[0] == graph.vcount()
+    assert not result.isnull().any().any()
+
+
+def test_custom_propagation_method_uses_igraph_with_default_backend():
+    """Custom methods that only set method stay on the igraph backend."""
+    graph = _directed_dangling_graph()
+    method = PropagationMethod(method=_pagerank_wrapper, non_negative=True)
+    result = network_propagation_with_null(
+        graph,
+        ["attr1"],
+        propagation_method=method,
+        null_strategy=NULL_STRATEGIES.VERTEX_PERMUTATION,
+        n_samples=4,
+    )
+    assert result.shape[0] == graph.vcount()
+
+
+@pytest.mark.requires_torch
+def test_torch_and_igraph_ppr_match_on_dangling_directed_graph():
+    """Torch PPR matches igraph on a directed graph with a sink."""
+    graph = _directed_dangling_graph()
+    reset = [1.0, 0.0, 0.5, 0.0, 0.0, 0.25]
+    igraph_scores = np.array(graph.personalized_pagerank(reset=reset))
+    torch_scores = _torch_ppr_scores(graph, reset)
+    np.testing.assert_allclose(torch_scores, igraph_scores, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.requires_torch
+def test_torch_and_igraph_ppr_match_with_weights_and_undirected():
+    """Torch PPR honors weights and directed=False the same way igraph does."""
+    graph = _directed_dangling_graph()
+    reset = [1.0, 0.0, 0.5, 0.0, 0.0, 0.25]
+    weighted_args = {NET_PROPAGATION_ADDITIONAL_ARGS.WEIGHTS: "weight"}
+    undirected_args = {
+        NET_PROPAGATION_ADDITIONAL_ARGS.WEIGHTS: "weight",
+        NET_PROPAGATION_ADDITIONAL_ARGS.DIRECTED: False,
+    }
+
+    np.testing.assert_allclose(
+        _torch_ppr_scores(graph, reset, weighted_args),
+        graph.personalized_pagerank(reset=reset, weights="weight"),
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    np.testing.assert_allclose(
+        _torch_ppr_scores(graph, reset, undirected_args),
+        graph.personalized_pagerank(reset=reset, weights="weight", directed=False),
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+@pytest.mark.requires_torch
+def test_torch_null_scores_match_igraph_null_scores():
+    """Torch and igraph vertex-permutation nulls agree for the same draws."""
+    graph = _directed_dangling_graph()
+    np.random.seed(0)
+    null_igraph = _vertex_permutation_null(
+        graph,
+        ["attr1"],
+        n_samples=6,
+        backend=NET_PROPAGATION_BACKENDS.IGRAPH,
+    )
+    np.random.seed(0)
+    null_torch = _vertex_permutation_null(
+        graph,
+        ["attr1"],
+        n_samples=6,
+        backend=NET_PROPAGATION_BACKENDS.TORCH,
+    )
+    np.testing.assert_allclose(
+        null_torch.values, null_igraph.values, atol=1e-5, rtol=1e-4
+    )
+
+
+@pytest.mark.requires_torch
+def test_torch_backend_rejects_unsupported_propagation_args():
+    """Torch nulls reject igraph kwargs they cannot honor."""
+    graph = _directed_dangling_graph()
+    with pytest.raises(ValueError, match="implementation"):
+        network_propagation_with_null(
+            graph,
+            ["attr1"],
+            n_samples=3,
+            backend=NET_PROPAGATION_BACKENDS.TORCH,
+            additional_propagation_args={"implementation": "prpack"},
+        )
+
+
+@pytest.mark.requires_torch
+def test_torch_backend_rejects_zero_reset_vector():
+    """Torch PPR rejects an all-zero reset vector."""
+    graph = _directed_dangling_graph()
+    WT, dangling_mask = _extract_ppr_transition_matrix(graph)
+    zero_reset = np.zeros((graph.vcount(), 1))
+    with pytest.raises(ValueError, match="zero for all vertices"):
+        _batch_ppr_propagate(
+            WT, zero_reset, NET_PROPAGATION_DEFAULTS.DAMPING, dangling_mask
+        )
+
+
+@pytest.mark.requires_torch
+def test_torch_backend_raises_when_ppr_does_not_converge():
+    """Torch PPR fails closed when max_iter is too small to converge."""
+    graph = _directed_dangling_graph()
+    WT, dangling_mask = _extract_ppr_transition_matrix(graph)
+    reset = np.array([[1.0], [0.0], [0.0], [0.0], [0.0], [0.0]])
+    with pytest.raises(RuntimeError, match="failed to converge"):
+        _batch_ppr_propagate(
+            WT,
+            reset,
+            NET_PROPAGATION_DEFAULTS.DAMPING,
+            dangling_mask,
+            tol=1e-12,
+            max_iter=1,
+        )

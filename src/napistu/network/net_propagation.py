@@ -19,10 +19,11 @@ network_propagation_with_null_repeated(..., n_runs=...)
     Run network_propagation_with_null multiple times and merge summaries (lower peak null RAM).
 """
 
+import importlib.util
 import logging
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import igraph as ig
 import numpy as np
@@ -39,8 +40,10 @@ from napistu.network.constants import (
     NET_PROPAGATION_DEFAULTS,
     NET_PROPAGATION_DEFS,
     NET_PROPAGATION_METRICS,
+    NET_PROPAGATION_TORCH_ARGS,
     NULL_STRATEGIES,
     PARAMETRIC_NULL_DEFAULT_DISTRIBUTION,
+    VALID_NET_PROPAGATION_BACKENDS,
     VALID_NET_PROPAGATION_METRICS,
     VALID_NULL_STRATEGIES,
 )
@@ -245,7 +248,7 @@ def network_propagation_with_null(
     quantile_method: str = QUANTILE_METHODS.DENSE,
     log2_enrichment_epsilon: float = LOG2_ENRICHMENT_EPSILON,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
     **null_kwargs,
 ) -> pd.DataFrame:
@@ -346,6 +349,15 @@ def network_propagation_with_null(
         :data:`~napistu.network.constants.LOG2_ENRICHMENT_EPSILON`).
     verbose : bool, optional
         Extra reporting. Default is False.
+    backend : str, optional
+        Null-propagation backend. ``None`` or ``"auto"`` uses torch when it is
+        installed and supported by the propagation method, otherwise igraph.
+        Pin ``"igraph"`` or ``"torch"`` when an analysis needs exact
+        reproducibility across machines. Explicit ``"torch"`` requires
+        ``pip install napistu[torch]``.
+    device : str, optional
+        Torch device for the batched null path. ``None`` auto-selects MPS,
+        CUDA, or CPU.
     **null_kwargs
         Additional arguments to pass to the null generator (e.g., mask, burn_in_ratio, etc.).
 
@@ -407,11 +419,7 @@ def network_propagation_with_null(
         )
 
     propagation_method = _ensure_propagation_method(propagation_method)
-    if backend not in propagation_method.supported_backends:
-        raise ValueError(
-            f"backend={backend!r} is not supported by this propagation method. "
-            f"Supported backends: {sorted(propagation_method.supported_backends)}"
-        )
+    backend = _resolve_backend(backend, propagation_method)
 
     # 1. Calculate observed propagated scores
     observed_scores = net_propagate_attributes(
@@ -634,7 +642,7 @@ def _attr_pooled_vertex_permutation_null(
     mask: Optional[Union[str, np.ndarray, List, Dict]] = MASK_KEYWORDS.ATTR,
     n_samples: int = 100,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
 ) -> pd.DataFrame:
     """
@@ -813,8 +821,8 @@ def _batch_ppr_propagate(
     P: np.ndarray,
     damping: float,
     dangling_mask: np.ndarray,
-    tol: float = 1e-6,
-    max_iter: int = 200,
+    tol: float = NET_PROPAGATION_DEFAULTS.TOL,
+    max_iter: int = NET_PROPAGATION_DEFAULTS.MAX_ITER,
     device: Optional[str] = None,
 ) -> np.ndarray:
     """Batched personalized PageRank via power iteration.
@@ -850,7 +858,10 @@ def _batch_ppr_propagate(
     """
     P = P.astype(np.float32)
     col_sums = P.sum(axis=0)
-    col_sums = np.where(col_sums == 0, 1.0, col_sums)
+    if np.any(col_sums <= 0):
+        raise ValueError(
+            "Null reset vector is zero for all vertices; cannot use as reset vector."
+        )
     P = P / col_sums[np.newaxis, :]
 
     return _batch_ppr_propagate_torch(
@@ -895,6 +906,8 @@ def _batch_ppr_propagate_torch(
         if has_dangling:
             dangling_idx = torch.from_numpy(np.where(dangling_mask)[0]).to(dev)
 
+        residual = None
+        is_converged = False
         for _ in range(max_iter):
             WTR = torch.sparse.mm(WT_torch, R_dev.cpu()).to(dev)
             if has_dangling:
@@ -907,10 +920,17 @@ def _batch_ppr_propagate_torch(
             else:
                 R_new = damping * WTR + one_minus_d * P_dev
 
-            if (R_new - R_dev).abs().max().item() < tol:
-                R_dev = R_new
-                break
+            residual = (R_new - R_dev).abs().max().item()
             R_dev = R_new
+            if residual < tol:
+                is_converged = True
+                break
+
+        if not is_converged:
+            raise RuntimeError(
+                "Batched personalized PageRank failed to converge after "
+                f"{max_iter} iterations (residual={residual}, tol={tol})."
+            )
 
         return R_dev.cpu().numpy()
 
@@ -1011,7 +1031,7 @@ def _edge_permutation_null(
     sampling_ratio: float = 0.1,
     n_samples: int = 100,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
 ) -> pd.DataFrame:
     """
@@ -1098,15 +1118,28 @@ def _ensure_propagation_method(
     return propagation_method
 
 
-def _extract_ppr_transition_matrix(graph: ig.Graph) -> tuple:
+def _extract_ppr_transition_matrix(
+    graph: ig.Graph,
+    additional_propagation_args: Optional[dict] = None,
+) -> tuple:
     """Extract the row-stochastic transition matrix transpose and dangling mask.
 
     igraph PPR formula: pr[v] = d * sum_{u->v} pr[u]/out_degree(u) + (1-d)*reset[v]
     Equivalently: PR = d * W.T @ PR + (1-d) * reset
     where W[u,v] = 1/out_degree(u) if edge u->v (row-stochastic outgoing).
 
+    Honors ``weights`` and ``directed`` from ``additional_propagation_args`` so
+    the torch null path walks the same graph as igraph observed scores.
+
     Returns WT (= W.T) in CSR format for power iteration and a boolean mask of
     zero-out-degree (dangling) nodes.
+
+    Parameters
+    ----------
+    graph : ig.Graph
+        Graph to convert into a transition matrix.
+    additional_propagation_args : dict, optional
+        Propagation kwargs. Uses ``weights`` and ``directed`` when present.
 
     Returns
     -------
@@ -1115,7 +1148,8 @@ def _extract_ppr_transition_matrix(graph: ig.Graph) -> tuple:
     dangling_mask : np.ndarray
         Boolean array of length n_nodes, True for zero-out-degree nodes.
     """
-    A = graph.get_adjacency_sparse()
+    _, directed, weights = _parse_torch_propagation_args(additional_propagation_args)
+    A = _ppr_adjacency_matrix(graph, directed=directed, weights=weights)
     row_sums = np.asarray(A.sum(axis=1)).flatten()
     dangling_mask = row_sums == 0
     safe_sums = row_sums.copy()
@@ -1350,7 +1384,7 @@ def _parametric_null(
     n_samples: int = 100,
     fit_kwargs: Optional[dict] = None,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
 ) -> pd.DataFrame:
     """
@@ -1516,7 +1550,7 @@ def _pooled_vertex_permutation_null(
     mask: Optional[Union[str, np.ndarray, List, Dict]] = MASK_KEYWORDS.ATTR,
     n_samples: int = 100,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
 ) -> pd.DataFrame:
     """
@@ -1655,10 +1689,102 @@ def _pooled_vertex_permutation_null(
     return pd.DataFrame(all_data, index=full_index, columns=attributes)
 
 
+def _is_torch_available() -> bool:
+    """Return True when the optional torch dependency can be imported."""
+    return importlib.util.find_spec("torch") is not None
+
+
+def _parse_torch_propagation_args(
+    additional_propagation_args: Optional[dict],
+) -> tuple:
+    """Validate torch-supported PPR kwargs and return damping, directed, weights."""
+    args = additional_propagation_args or {}
+    unknown_args = sorted(set(args) - set(NET_PROPAGATION_TORCH_ARGS))
+    if unknown_args:
+        raise ValueError(
+            "Torch backend does not support additional_propagation_args "
+            f"{unknown_args}. Supported args: {list(NET_PROPAGATION_TORCH_ARGS)}"
+        )
+    damping = args.get(
+        NET_PROPAGATION_ADDITIONAL_ARGS.DAMPING, NET_PROPAGATION_DEFAULTS.DAMPING
+    )
+    directed = args.get(
+        NET_PROPAGATION_ADDITIONAL_ARGS.DIRECTED, NET_PROPAGATION_DEFAULTS.DIRECTED
+    )
+    weights = args.get(NET_PROPAGATION_ADDITIONAL_ARGS.WEIGHTS)
+    return damping, directed, weights
+
+
+def _ppr_adjacency_matrix(
+    graph: ig.Graph,
+    directed: bool,
+    weights: Optional[Union[str, Sequence[float]]],
+) -> scipy.sparse.csr_matrix:
+    """Build the adjacency matrix used by personalized PageRank."""
+    work_graph = graph
+    attr_name = None
+    if weights is not None or (not directed and graph.is_directed()):
+        work_graph = graph.copy()
+
+    if isinstance(weights, str):
+        if weights not in work_graph.es.attributes():
+            raise ValueError(f"Edge attribute {weights!r} is missing from the graph.")
+        attr_name = weights
+    elif weights is not None:
+        weight_values = list(weights)
+        if len(weight_values) != work_graph.ecount():
+            raise ValueError(
+                "weights must have one value per edge; "
+                f"got {len(weight_values)} values for {work_graph.ecount()} edges."
+            )
+        attr_name = "_napistu_ppr_weights"
+        work_graph.es[attr_name] = weight_values
+
+    if not directed and work_graph.is_directed():
+        combine_edges = {attr_name: "sum"} if attr_name is not None else None
+        work_graph.to_undirected(combine_edges=combine_edges)
+
+    if attr_name is None:
+        return work_graph.get_adjacency_sparse().tocsr()
+    return work_graph.get_adjacency_sparse(attribute=attr_name).tocsr()
+
+
+def _resolve_backend(
+    backend: Optional[str],
+    propagation_method: "PropagationMethod",
+) -> str:
+    """Resolve auto/None backends and validate an explicit backend choice."""
+    if backend is None or backend == NET_PROPAGATION_BACKENDS.AUTO:
+        can_use_torch = (
+            NET_PROPAGATION_BACKENDS.TORCH in propagation_method.supported_backends
+            and _is_torch_available()
+        )
+        if can_use_torch:
+            return NET_PROPAGATION_BACKENDS.TORCH
+        if NET_PROPAGATION_BACKENDS.IGRAPH in propagation_method.supported_backends:
+            return NET_PROPAGATION_BACKENDS.IGRAPH
+        raise ValueError(
+            "No supported backend is available for this propagation method. "
+            f"Supported backends: {sorted(propagation_method.supported_backends)}"
+        )
+
+    if backend not in VALID_NET_PROPAGATION_BACKENDS:
+        raise ValueError(
+            f"backend={backend!r} is invalid. "
+            f"Valid backends: {sorted(VALID_NET_PROPAGATION_BACKENDS)}"
+        )
+    if backend not in propagation_method.supported_backends:
+        raise ValueError(
+            f"backend={backend!r} is not supported by this propagation method. "
+            f"Supported backends: {sorted(propagation_method.supported_backends)}"
+        )
+    return backend
+
+
 def _prepare_torch_batch(
     graph: ig.Graph,
     propagation_method: "PropagationMethod",
-    backend: str,
+    backend: Optional[str],
     additional_propagation_args: Optional[dict],
 ) -> Optional[tuple]:
     """Validate backend and prepare torch batch inputs if applicable.
@@ -1669,10 +1795,10 @@ def _prepare_torch_batch(
         Graph to extract the transition matrix from.
     propagation_method : PropagationMethod
         Already-resolved propagation method.
-    backend : str
-        Requested backend. Must appear in propagation_method.supported_backends.
+    backend : str, optional
+        Requested backend. ``None`` or ``"auto"`` selects torch when available.
     additional_propagation_args : dict, optional
-        Propagation kwargs; used to extract the damping factor.
+        Propagation kwargs. Torch honors damping, directed, and weights.
 
     Returns
     -------
@@ -1689,11 +1815,7 @@ def _prepare_torch_batch(
         If backend is 'torch' but extract_transition_matrix or batch_method
         are not implemented on the propagation method.
     """
-    if backend not in propagation_method.supported_backends:
-        raise ValueError(
-            f"backend={backend!r} is not supported by this propagation method. "
-            f"Supported backends: {sorted(propagation_method.supported_backends)}"
-        )
+    backend = _resolve_backend(backend, propagation_method)
     if backend == NET_PROPAGATION_BACKENDS.IGRAPH:
         return None
     if backend == NET_PROPAGATION_BACKENDS.TORCH:
@@ -1706,9 +1828,9 @@ def _prepare_torch_batch(
                 "extract_transition_matrix or batch_method is not implemented "
                 "on this propagation method."
             )
-        WT, dangling_mask = propagation_method.extract_transition_matrix(graph)
-        damping = (additional_propagation_args or {}).get(
-            NET_PROPAGATION_ADDITIONAL_ARGS.DAMPING, NET_PROPAGATION_DEFAULTS.DAMPING
+        damping, _, _ = _parse_torch_propagation_args(additional_propagation_args)
+        WT, dangling_mask = propagation_method.extract_transition_matrix(
+            graph, additional_propagation_args
         )
         return WT, dangling_mask, damping
     raise NotImplementedError(
@@ -1829,7 +1951,7 @@ def _uniform_null(
     additional_propagation_args: Optional[dict] = None,
     mask: Optional[Union[str, np.ndarray, List, Dict]] = MASK_KEYWORDS.ATTR,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
 ) -> pd.DataFrame:
     """
@@ -1938,7 +2060,7 @@ def _vertex_permutation_null(
     replace: bool = False,
     n_samples: int = 100,
     verbose: bool = False,
-    backend: str = NET_PROPAGATION_BACKENDS.TORCH,
+    backend: Optional[str] = None,
     device: Optional[str] = None,
 ) -> pd.DataFrame:
     """
